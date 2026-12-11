@@ -1,0 +1,74 @@
+#### Headless GPU demo image for UniLace (RAL 2024, "Benchmarking and Simulating Bimanual Robot Shoe Lacing").
+####
+#### Layered on the image built from the UNTOUCHED upstream `Dockerfile` (CUDA 11.1 devel, Ubuntu 20.04,
+#### ROS Noetic, MoveIt, Fast Downward release-20.06). This layer adds:
+####   * Xvfb + Vulkan loader + X client libraries so the prebuilt Unity (IL2CPP) players run headless,
+####     rendering on the NVIDIA GPU through Vulkan (-force-vulkan) and presenting to a small Xvfb screen;
+####   * the prebuilt Unity executables (Build.zip, ~235 MB, OneDrive link from the README), unpacked to
+####     /UniLace/UniLace/Build (the path hard-coded in the upstream Python scripts);
+####   * the catkin workspace: uni_lace (this checkout) + ROS-TCP-Endpoint + the paper's baseline
+####     (robot_sl + yumi-moveit, which `make install-baseline` clones over SSH), built with 3 jobs;
+####   * demo scripts in docker/demo (see run_demo.sh).
+####
+#### Build (from the repository root):
+####   docker build --progress=plain -t osrr/imperialcollegelondon__unilace:upstream .           # upstream Dockerfile
+####   docker build --progress=plain -f docker/Dockerfile.demo -t osrr/imperialcollegelondon__unilace:demo .
+####
+#### Run (GPU needed; Unity renders through the NVIDIA Vulkan driver):
+####   docker run --rm --name osrr_unilace --gpus all -e NVIDIA_DRIVER_CAPABILITIES=all --cpus=3 \
+####     -e ROS_MASTER_PORT=11699 osrr/imperialcollegelondon__unilace:demo    # default: paper baseline, ~13 min
+####   ... same ... osrr/imperialcollegelondon__unilace:demo /UniLace/docker/demo/run_demo.sh gym   # UniLaceGym step/reset, ~1 min
+####   ... same ... osrr/imperialcollegelondon__unilace:demo /UniLace/docker/demo/run_demo.sh demo  # README Demo scene (stochastic)
+#### baseline = README "make start-live" + "make run-baseline": robot_sl (vision, LAMA planner, MoveIt) laces the
+#### 6-eyelet shoe in UniLaceLive; PASS = trial ran to the end and was scored; the scene judge outcome
+#### (success, k/6 eyelets laced, from /groundtruth) and the metrics are printed.
+#### Each mode prints "[demo] RESULT: PASS|FAIL" and exits. Options: -e DEMO_TIMEOUT=<s> (demo: per attempt, default 240;
+#### baseline: default 1500), -e DEMO_ATTEMPTS=3 (demo), -e DEMO_RES=640x360. Outputs (screens, logs) in /tmp/demo_out.
+#### If the OneDrive link dies, unpack Build.zip on the host and mount it: -v <data>/Build:/UniLace/UniLace/Build
+ARG BASE_IMAGE=osrr/imperialcollegelondon__unilace:upstream
+FROM ${BASE_IMAGE}
+
+SHELL ["/bin/bash", "-c"]
+ENV DEBIAN_FRONTEND=noninteractive
+
+# The upstream image keeps the ROS apt source; refresh its key (the ros.asc key from 2019 expired in 2025).
+RUN curl -sSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key -o /usr/share/keyrings/ros-archive-keyring.gpg && \
+    echo "deb [signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros/ubuntu focal main" \
+      > /etc/apt/sources.list.d/ros-noetic.list && \
+    rm -f /etc/apt/sources.list.d/cuda.list /etc/apt/sources.list.d/nvidia-ml.list && \
+    apt-get update && apt-get install -y --no-install-recommends \
+      xvfb xauth x11-utils x11-apps imagemagick tesseract-ocr libvulkan1 vulkan-tools libgl1 libglu1-mesa libegl1 \
+      libxcursor1 libxinerama1 libxi6 libxrandr2 libxss1 libxxf86vm1 libx11-xcb1 \
+      libminizip1 libgomp1 unzip ros-noetic-tf ros-noetic-tf2-ros ros-noetic-cv-bridge \
+    && rm -rf /var/lib/apt/lists/*
+
+# (The NVIDIA Vulkan ICD json is mounted at run time by the container toolkit with -e NVIDIA_DRIVER_CAPABILITIES=all.)
+
+# Prebuilt Unity players (README step 3).
+# Each <Scene>.x86_64 is then replaced by docker/unity_wrapper.sh, which starts the real player with
+# -force-vulkan, a 640x360 window, quality "Low" and a log file (the upstream scripts pass no arguments).
+COPY docker/fetch_build.sh docker/unity_wrapper.sh docker/install_unity_wrappers.sh /tmp/unity/
+RUN bash /tmp/unity/fetch_build.sh /UniLace/UniLace && bash /tmp/unity/install_unity_wrappers.sh /UniLace/UniLace/Build
+
+# catkin workspace: uni_lace + ROS-TCP-Endpoint (Makefile .compile) + baseline (Makefile install-baseline).
+RUN mkdir -p /catkin_ws/src && cd /catkin_ws/src && \
+    git clone https://github.com/Unity-Technologies/ROS-TCP-Endpoint.git && git -C ROS-TCP-Endpoint checkout -q 993d366 && \
+    git clone https://github.com/ImperialCollegeLondon/robot_sl.git && git -C robot_sl checkout -q 65c5c64 && \
+    git clone https://github.com/ImperialCollegeLondon/yumi-moveit.git && git -C yumi-moveit checkout -q 29acea5 && \
+    # MoveIt 1.1.16 (current Noetic) dropped the jump_threshold argument of compute_cartesian_path
+    # (robot_sl passes jump_threshold=2.0; with 1.1.16 the joint-space jump check is simply not applied).
+    sed -i 's/compute_cartesian_path(way_points, eef_step, jump_threshold)/compute_cartesian_path(way_points, eef_step)/' \
+        robot_sl/sl_ctrl/scripts/yumi_ctrl.py && grep -c 'compute_cartesian_path(way_points, eef_step)' robot_sl/sl_ctrl/scripts/yumi_ctrl.py
+COPY catkin_ws/src/uni_lace /catkin_ws/src/uni_lace
+RUN cd /catkin_ws && source /opt/ros/noetic/setup.bash && \
+    catkin config --extend /opt/ros/noetic && catkin build -j3 -p1 --no-status
+
+# Rest of the checkout at /UniLace (paths hard-coded upstream: /UniLace/param_live.yaml, /UniLace/user_gym_policy).
+COPY param_live.yaml /UniLace/param_live.yaml
+COPY user_gym_policy /UniLace/user_gym_policy
+COPY docker /UniLace/docker
+RUN chmod +x /UniLace/docker/demo/*.sh /UniLace/docker/*.sh
+
+WORKDIR /catkin_ws
+ENTRYPOINT ["/UniLace/docker/demo/entrypoint.sh"]
+CMD ["/UniLace/docker/demo/run_demo.sh", "baseline"]
